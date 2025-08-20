@@ -1064,6 +1064,7 @@ export const schemaCheckRelations = relations(schemaChecks, ({ many }) => ({
 
 export const users = pgTable('users', {
   id: uuid('id').primaryKey(),
+  external_id: text('external_id'),
   email: text('email').unique().notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   active: boolean('active').notNull().default(true),

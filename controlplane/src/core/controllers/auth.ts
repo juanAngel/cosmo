@@ -5,6 +5,7 @@ import { eq } from 'drizzle-orm';
 import { lru } from 'tiny-lru';
 import { uid } from 'uid';
 import { PlatformEventName } from '@wundergraph/cosmo-connect/dist/notifications/events_pb';
+import { v5 as uuidv5, validate as uuidValidate } from 'uuid';
 import { cosmoIdpHintCookieName, decodeJWT, DEFAULT_SESSION_MAX_AGE_SEC, encrypt } from '../crypto/jwt.js';
 import { CustomAccessTokenClaims, UserInfoEndpointResponse, UserSession } from '../../types/index.js';
 import * as schema from '../../db/schema.js';
@@ -19,6 +20,8 @@ import { OrganizationInvitationRepository } from '../repositories/OrganizationIn
 import { DefaultNamespace, NamespaceRepository } from '../repositories/NamespaceRepository.js';
 import { OrganizationGroupRepository } from '../repositories/OrganizationGroupRepository.js';
 
+
+const USER_ID_NAMESPACE = "a832fe1b-12cb-41fc-98fc-3cb05bfa94c9";
 export type AuthControllerOptions = {
   db: PostgresJsDatabase<typeof schema>;
   organizationRepository: OrganizationRepository;
@@ -122,6 +125,9 @@ const plugin: FastifyPluginCallback<AuthControllerOptions> = function Auth(fasti
 
         // decodeJWT will throw an error if the token is invalid or expired
         const accessTokenPayload = decodeJWT<CustomAccessTokenClaims>(accessToken);
+        req.log.debug('Access token payload: ' + JSON.stringify(accessTokenPayload));
+        req.log.debug('Refresh token: ' + refreshToken);
+        req.log.debug('ID token: ' + idToken);
 
         // Clear the PKCE cookie
         opts.authUtils.clearCookie(res, opts.pkce.cookieName);
@@ -131,32 +137,61 @@ const plugin: FastifyPluginCallback<AuthControllerOptions> = function Auth(fasti
         const sessionExpiresIn = DEFAULT_SESSION_MAX_AGE_SEC;
         const sessionExpiresDate = new Date(Date.now() + 1000 * sessionExpiresIn);
 
-        const userId = accessTokenPayload.sub!;
-        const userEmail = accessTokenPayload.email!;
+        let userId:string;
+        const externalUserId:string| undefined = accessTokenPayload.sub;
+
+        console.log('External user ID:', externalUserId);
+
+        if(uuidValidate(accessTokenPayload.sub!)) {
+          userId = accessTokenPayload.sub!;
+        }else{
+          userId = uuidv5(accessTokenPayload.sub!, USER_ID_NAMESPACE); // Use a namespace to generate a consistent UUID
+        }
         const firstName = accessTokenPayload.given_name || '';
         const lastName = accessTokenPayload.family_name || '';
+        const [rbac, userOrgs] = opts.authUtils.getRBAC(res, accessTokenPayload);
+        let userEmail: string;
+
+        if (accessTokenPayload.email) {
+          userEmail = accessTokenPayload.email;
+        }else{
+          const userInfoData = await opts.authUtils.getUserInfo(accessToken);
+          req.log.debug('User info data: ' + JSON.stringify(userInfoData));
+
+          userEmail = userInfoData.email;
+        }
+        console.debug('user with ID: ' + userId + ' and email: ' + userEmail);
+
+
+        req.log.debug('RBAC: ' + JSON.stringify(rbac));
 
         const insertedSession = await opts.db.transaction(async (tx) => {
+          console.debug('Inserting user with ID: ' + userId + ' and email: ' + userEmail);
+
           // Upsert the user
           await tx
             .insert(users)
             .values({
               id: userId,
-              email: accessTokenPayload.email,
+              email: userEmail,
+              external_id: externalUserId,
             })
             .onConflictDoUpdate({
               target: users.id,
               // Update the fields when the user already exists
               set: {
-                email: accessTokenPayload.email,
+                email: userEmail,
               },
             })
             .execute();
 
-          if (accessTokenPayload.groups && accessTokenPayload.groups.length > 0) {
-            const keycloakOrgs = new Set(accessTokenPayload.groups.map((grp) => grp.split('/')[1]));
+          req.log.debug('RBAC length: ' + rbac.length);
+          if (rbac.length > 0) {
+            const keycloakOrgs = new Set(userOrgs.flatMap((r) => r.id));
             const orgRepo = new OrganizationRepository(req.log, tx, opts.defaultBillingPlanId);
             const orgGroupRepo = new OrganizationGroupRepository(tx);
+
+            req.log.debug('Keycloak orgs: ', keycloakOrgs);
 
             // delete all the org member roles
             for (const slug of keycloakOrgs) {
@@ -177,8 +212,8 @@ const plugin: FastifyPluginCallback<AuthControllerOptions> = function Auth(fasti
             }
 
             // upserting the members into the orgs and inserting their roles.
-            for (const kcGroup of accessTokenPayload.groups) {
-              const slug = kcGroup.split('/')[1];
+            for (const role of rbac) {
+              const slug = role.organizationName[0];
               const dbOrg = await orgRepo.bySlug(slug);
               if (!dbOrg) {
                 continue;
@@ -201,7 +236,7 @@ const plugin: FastifyPluginCallback<AuthControllerOptions> = function Auth(fasti
                 .returning()
                 .execute();
 
-              const groupName = kcGroup.split('/')?.[2];
+              const groupName = role.name;
               if (!groupName) {
                 continue;
               }
@@ -258,24 +293,48 @@ const plugin: FastifyPluginCallback<AuthControllerOptions> = function Auth(fasti
         const orgs = await opts.organizationRepository.memberships({
           userId,
         });
+        req.log.debug('User organizations:' + JSON.stringify(orgs));
 
         if (orgs.length === 0) {
+          const organizationSlug = uid(8);
+
+          const kcRootGroupId = '1d7f667f-a815-40f1-9d62-9d3c7f6b38ee';
+          const kcCreatedGroups = [
+            {
+              id: kcRootGroupId,
+              name: 'admin'
+            },
+            {
+              id: '2d7f667f-a815-40f1-9d62-9d3c7f6b38ee',
+              name: 'developer'
+            },
+            {
+              id: '3d7f667f-a815-40f1-9d62-9d3c7f6b38ee',
+              name: 'viewer'
+            },
+          ];
+          /*
           await opts.keycloakClient.authenticateClient();
 
-          const organizationSlug = uid(8);
+          
 
           const [kcRootGroupId, kcCreatedGroups] = await opts.keycloakClient.seedGroup({
             userID: userId,
             organizationSlug,
             realm: opts.keycloakRealm,
           });
+          */
 
+          
           await opts.db.transaction(async (tx) => {
             const orgRepo = new OrganizationRepository(req.log, tx, opts.defaultBillingPlanId);
             const orgGroupRepo = new OrganizationGroupRepository(tx);
+            const organizationName = userOrgs.length > 0
+              ? userOrgs[0].name
+              : userEmail.split('@')[0];
 
             const insertedOrg = await orgRepo.createOrganization({
-              organizationName: userEmail.split('@')[0],
+              organizationName,
               organizationSlug,
               ownerID: userId,
               kcGroupId: kcRootGroupId,

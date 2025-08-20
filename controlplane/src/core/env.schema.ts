@@ -66,6 +66,12 @@ export const envVariables = z
     DB_TLS_CA: z.string().optional(),
     DB_TLS_KEY: z.string().optional(),
     /**
+     * OIDC
+     */
+    OIDC_CLIENT_ID: z.string().optional(),
+    OIDC_DISCOVERY_URL: z.string().url().optional(),
+    OIDC_GROUP_URN: z.string().optional(),
+    /**
      * Keycloak
      */
     KC_REALM: z.string(),

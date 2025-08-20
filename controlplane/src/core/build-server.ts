@@ -53,6 +53,26 @@ import {
   createReactivateOrganizationWorker,
   ReactivateOrganizationQueue,
 } from './workers/ReactivateOrganizationWorker.js';
+export interface OidcConfig {
+  clientId: string;
+  discoveryUrl: string;
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  userInfoEndpoint: string;
+  issuer: string;
+}
+export async function DiscoveryOidcConfig(clientId: string, url: string): Promise<OidcConfig> {
+  const response = await fetch(`${url}`);
+  const config = await response.json();
+  return {
+    clientId,
+    discoveryUrl: url,
+    authorizationEndpoint: config.authorization_endpoint,
+    tokenEndpoint: config.token_endpoint,
+    userInfoEndpoint: config.userinfo_endpoint,
+    issuer: config.issuer,
+  };
+}
 
 export interface BuildConfig {
   logger: LoggerOptions;
@@ -70,6 +90,8 @@ export interface BuildConfig {
   debugSQL?: boolean;
   production?: boolean;
   clickhouseDsn?: string;
+  groupUrn?: string;
+  oidc?: OidcConfig;
   keycloak: {
     loginRealm: string;
     realm: string;
@@ -219,17 +241,31 @@ export default async function build(opts: BuildConfig) {
     logger.warn('ClickHouse connection not configured');
   }
 
+  const clientId = opts.oidc?.clientId || opts.keycloak.clientId;
+  const openIdApiBaseUrl = opts.oidc?.issuer || opts.keycloak.apiUrl + '/realms/' + opts.keycloak.realm;
+  const openIdFrontendUrl = opts.oidc?.issuer || opts.keycloak.apiUrl + '/realms/' + opts.keycloak.realm;
+  const discoveryUrl = openIdApiBaseUrl + '/.well-known/openid-configuration';
+  const tokenUrl = opts.oidc?.tokenEndpoint || opts.keycloak.apiUrl + '/realms/' + opts.keycloak.realm + '/protocol/openid-connect/token';
+  const userInfoUrl = opts.oidc?.userInfoEndpoint || opts.keycloak.apiUrl + '/realms/' + opts.keycloak.realm + '/protocol/openid-connect/userinfo';
+  const authorizationUrl = opts.oidc?.authorizationEndpoint || opts.keycloak.apiUrl + '/realms/' + opts.keycloak.realm + '/protocol/openid-connect/auth';
+  const groupUrn = opts.groupUrn || 'group';
+
   const authUtils = new AuthUtils(fastify.db, {
     jwtSecret: opts.auth.secret,
     session: {
       cookieName: userSessionCookieName,
     },
     oauth: {
-      clientID: opts.keycloak.clientId,
+      clientID: clientId,
       redirectUri: opts.auth.redirectUri,
-      openIdApiBaseUrl: opts.keycloak.apiUrl + '/realms/' + opts.keycloak.realm,
-      openIdFrontendUrl: opts.keycloak.frontendUrl + '/realms/' + opts.keycloak.realm,
+      openIdApiBaseUrl,
+      openIdFrontendUrl,
       logoutRedirectUri: opts.auth.webBaseUrl + '/login',
+      discoveryUrl,
+      tokenUrl,
+      userInfoUrl,
+      authorizationUrl,
+      groupUrn,
     },
     pkce: {
       cookieName: pkceCodeVerifierCookieName,

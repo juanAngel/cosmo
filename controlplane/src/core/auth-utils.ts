@@ -4,7 +4,7 @@ import axios from 'axios';
 import { eq } from 'drizzle-orm';
 import { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { EnumStatusCode } from '@wundergraph/cosmo-connect/dist/common/common_pb';
-import { PKCECodeChallenge, UserInfoEndpointResponse, UserSession } from '../types/index.js';
+import { CustomAccessTokenClaims, PKCECodeChallenge, UserInfoEndpointResponse, UserSession } from '../types/index.js';
 import * as schema from '../db/schema.js';
 import { sessions } from '../db/schema.js';
 import {
@@ -24,10 +24,15 @@ export type AuthUtilsOptions = {
   jwtSecret: string;
   oauth: {
     clientID: string;
+    discoveryUrl: string;
+    authorizationUrl: string;
+    tokenUrl: string;
+    userInfoUrl: string;
     openIdApiBaseUrl: string;
     openIdFrontendUrl: string;
     redirectUri: string;
     logoutRedirectUri: string;
+    groupUrn: string;
   };
   session: {
     cookieName: string;
@@ -40,12 +45,22 @@ export type AuthUtilsOptions = {
 const tokenExpirationWindowSkew = 60 * 5;
 const pkceMaxAgeSec = 60 * 15; // 15 minutes
 const pkceCodeAlgorithm = 'S256';
-const scope = 'openid profile email';
+const scope = 'openid profile email offline_access';
+
+interface Role{
+  name: string;
+  organizationName: string[];
+}
+interface Org{
+  id: string;
+  name: string;
+}
 
 export default class AuthUtils {
   private webUrl: URL;
   private readonly webDomain: string;
   private readonly secureCookie: boolean = false;
+  private readonly groupUrn: string;
 
   constructor(
     private db: PostgresJsDatabase<typeof schema>,
@@ -54,6 +69,59 @@ export default class AuthUtils {
     this.webUrl = new URL(opts.webBaseUrl);
     this.webDomain = this.webUrl.hostname.replace(/^[^.]+\./g, '');
     this.secureCookie = this.webUrl.protocol === 'https:';
+    this.groupUrn = opts.oauth.groupUrn;
+  }
+
+  getRBAC(res: FastifyReply,jwt: CustomAccessTokenClaims & { [key: string]: any }): [Role[], Org[]] {
+    type zitadelRole = {
+      [key: string]: {
+        [key: string]: string;
+      };
+    };
+    res.log.debug('RBAC JWT: ' + this.groupUrn);
+    let r: [Role[], Org[]] = [[], []];
+    switch (this.groupUrn) {
+      case 'group': {
+        if (jwt.groups && jwt.groups.length > 0) {
+          const role = jwt.groups.map((group) => {
+            return {
+              name: group.split('/')[2],
+            } as Role;
+          });
+          const org = jwt.groups.map((group) => {
+            return {
+              id: group.split('/')[2],
+              name: group.split('/')[1],
+            } as Org;
+          });
+          r = [role, org];
+        }
+        break;
+      }
+      case 'urn:zitadel:iam:org:project:roles': {
+        const jwtRoles = jwt['urn:zitadel:iam:org:project:roles'] as zitadelRole | undefined;
+        if (typeof jwtRoles === 'object' && jwtRoles !== null) {
+          const entries: [Role, Org[]][] = Object.entries(jwtRoles).map(([key, value]) => {
+            const rbac: Role = {
+              name: key,
+              organizationName: Object.values(value).map((orgName) => orgName.split('.')[0]),
+            };
+            const orgs = Object.entries(value).map(([orgId, orgName]) => ({
+              id: orgId,
+              name: orgName.split('.')[0],
+            }));
+            return [rbac, orgs];
+          });
+          const roles = entries.map(([role,org]) => role);
+          const orgs = entries.flatMap(([role,org]) => org);
+
+          r = [roles, orgs];
+        }
+        break;
+      }
+    }
+    res.log.debug('RBAC: ' + JSON.stringify(r));
+    return r;
   }
 
   // https://www.keycloak.org/docs/latest/upgrading/index.html#openid-connect-logout
@@ -125,7 +193,7 @@ export default class AuthUtils {
 
   async getUserInfo(accessToken: string) {
     const res = await axios({
-      url: this.opts.oauth.openIdApiBaseUrl + '/protocol/openid-connect/userinfo',
+      url: this.opts.oauth.userInfoUrl,
       method: 'GET',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -147,7 +215,7 @@ export default class AuthUtils {
     idToken: string;
   }> {
     const res = await axios({
-      url: this.opts.oauth.openIdApiBaseUrl + '/protocol/openid-connect/token',
+      url: this.opts.oauth.tokenUrl,
       method: 'POST',
       data: new URLSearchParams({
         refresh_token: refreshToken,
@@ -197,7 +265,7 @@ export default class AuthUtils {
 
     const idpHint = sso || provider;
 
-    const authorizationUrl = new URL(this.opts.oauth.openIdFrontendUrl + '/protocol/openid-connect/' + authAction);
+    const authorizationUrl = new URL(this.opts.oauth.authorizationUrl);
     authorizationUrl.searchParams.set('client_id', this.opts.oauth.clientID);
     authorizationUrl.searchParams.set('code_challenge', codeChallenge);
     authorizationUrl.searchParams.set('code_challenge_method', pkceCodeAlgorithm);
@@ -263,7 +331,7 @@ export default class AuthUtils {
     }
 
     const resp = await axios({
-      url: this.opts.oauth.openIdApiBaseUrl + '/protocol/openid-connect/token',
+      url: this.opts.oauth.tokenUrl,
       method: 'POST',
       data: new URLSearchParams({
         grant_type: 'authorization_code',
@@ -277,6 +345,8 @@ export default class AuthUtils {
     if (resp.status !== 200) {
       throw new AuthenticationError(EnumStatusCode.ERROR_NOT_AUTHENTICATED, 'Token request failed');
     }
+
+    req.log.debug({ access_token: resp.data }, 'Auth callback response');
 
     return {
       accessToken: resp.data.access_token,

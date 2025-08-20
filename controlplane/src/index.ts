@@ -3,7 +3,7 @@ import pino from 'pino';
 
 import 'dotenv/config';
 
-import build, { BuildConfig } from './core/build-server.js';
+import build, { BuildConfig, DiscoveryOidcConfig } from './core/build-server.js';
 import { envVariables } from './core/env.schema.js';
 
 const {
@@ -24,6 +24,9 @@ const {
   AUTH_REDIRECT_URI,
   WEB_BASE_URL,
   AUTH_JWT_SECRET,
+  OIDC_CLIENT_ID,
+  OIDC_DISCOVERY_URL,
+  OIDC_GROUP_URN,
   KC_REALM,
   KC_LOGIN_REALM,
   KC_CLIENT_ID,
@@ -67,6 +70,8 @@ const {
   CDN_BASE_URL,
 } = envVariables.parse(process.env);
 
+const oidcConfig = OIDC_CLIENT_ID && OIDC_DISCOVERY_URL? await DiscoveryOidcConfig(OIDC_CLIENT_ID, OIDC_DISCOVERY_URL) : undefined;
+
 const options: BuildConfig = {
   database: {
     url: DB_URL,
@@ -86,6 +91,8 @@ const options: BuildConfig = {
     level: LOG_LEVEL as pino.LevelWithSilent,
   },
   openaiAPIKey: OPENAI_API_KEY,
+  oidc: oidcConfig,
+  groupUrn: OIDC_GROUP_URN,
   keycloak: {
     realm: KC_REALM,
     loginRealm: KC_LOGIN_REALM,
